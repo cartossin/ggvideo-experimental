@@ -2757,8 +2757,9 @@
     var MAX_LIVE_SHEETS = 8;
     // Web copies playing in the grid at once (each up to a 1080p decoder).
     var MAX_PLAYING_WEB_COPIES = 8;
-    // A paused sheet is kept this long, so scrolling back resumes it at
-    // once; then its element and texture are freed.
+    // A paused sheet whose file is all downloaded is kept this long, so
+    // scrolling back resumes it at once; then its element and texture are
+    // freed. One still downloading is freed at once (stopPlayer).
     var RELEASE_AFTER_MS = 15000;
 
     var atlas = window.videoAtlas && window.videoAtlas.tiers && window.videoAtlas.names ? window.videoAtlas : null;
@@ -3169,11 +3170,27 @@
       return candidates.slice(0, MAX_PLAYING_WEB_COPIES).map(function (c) { return c.key; });
     }
 
-    // A sheet not wanted pauses (kept a while for scrolling back); a web
-    // copy is freed at once.
+    // A sheet not wanted pauses (kept a while for scrolling back) if its
+    // file is all downloaded; one still downloading, and a web copy, are
+    // freed at once. A paused element stops reading its response once it
+    // has buffered enough, but the request stays open: over HTTP/2 the
+    // bytes the server already sent and nobody reads count against the
+    // whole connection's receive window (Chromium: 15 MB, credited back
+    // only as they are read), so two or three such sheets stop every other
+    // response of the page, posters, sheets and pages alike, until they
+    // are freed; over HTTP/1.1 each holds one of the six connections.
+    // Freeing the element cancels its request, which gives the window back.
     function stopPlayer(player) {
-      if (isWebCopyKey(player.key)) releasePlayer(player);
+      if (isWebCopyKey(player.key) || !downloadedWhole(player.video)) releasePlayer(player);
       else pausePlayer(player);
+    }
+
+    // Whether the element has its whole file: one buffered range from the
+    // start to the end (its request is then finished and holds nothing).
+    function downloadedWhole(video) {
+      var buffered = video.buffered;
+      if (!(video.duration > 0) || buffered.length !== 1) return false;
+      return buffered.start(0) <= 0.1 && buffered.end(0) >= video.duration - 0.1;
     }
 
     function pauseAll() {
