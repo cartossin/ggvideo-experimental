@@ -239,6 +239,34 @@ What the server makes for each video, in this order:
    decoder per tile. Its memory is two chunks of frames
    (`VIDEO_MOSAIC_MEMORY`, 512 MiB, at least a second each: about 600 MB
    at 4K) plus x264's (about 1 to 1.5 GB at 4K).
+
+   **Poster sheets.** Each h200 mosaic has stills beside it,
+   `posters-h200-<N>-<B>.avif`, each a band of two of its rows (as wide
+   as the mosaic, 416 px tall, 20 to 28 posters), with every tile's
+   poster at exactly that tile's rectangle and the same 4 px skirt of its
+   edge pixels. Where the grid draws video tiles from the 200 px tier, it
+   cuts their posters out of these instead of fetching one `.h200.avif`
+   per video, so a screen of video tiles is about a dozen files, not
+   hundreds, and a poster sits exactly where its moving picture will
+   (photos keep their own files). Bands rather than whole mosaics because
+   a mosaic of 100 to 140 posters is about two screens of a mixed folder,
+   and on a slow link the screen waited for the half it did not show. A
+   poster is made from the video's h400 rendition, scaled to its tile
+   once, and each band is encoded by vips like the renditions (AVIF Q80,
+   effort 2), so it shows the same colours. Measured on a folder of
+   1,000 real 480p videos, at `#size4` on a 1920x1080 screen at device
+   scale 2 (headless Chromium): 37 bands of up to 260 KB, 7.1 MB in all
+   (the per-file posters: 7.7 MB), made in 17 s at `CPU_BUDGET` 12; 20
+   to 37 requests at load and about 50 after scrolling through, where it
+   was 200 to 750 and 500 to 1,000; every tile on screen sharp after 2.0
+   to 3.6 s, where it took 3 to 11 s with the moving tiles starting at the
+   same time, and on a 10 Mbit/s link after 2.6 to 2.8 s, where it took
+   4.8 to 5 s (with no moving tiles: 2.1 to 2.4 s against 1.7 to 2.2 s,
+   and 2.3 to 2.7 s against 3.2 to 3.5 s).
+   They are made with the atlas and follow its rules (a band whose
+   posters did not move is reused); a poster made again by the still
+   pipeline makes its band again. A band that cannot be made leaves its
+   tiles to their own files.
 3. **Web copy.** `gg/<name>.web.mp4`: H.264 High, yuv420p, AAC stereo (or no
    sound if the video has none), the index at the front of the file
    (faststart), at most `VIDEO_WEB_MAX_HEIGHT` (1080) lines on the short
@@ -333,7 +361,9 @@ every tile of the other tiers in its place (the layout is kept across
 tier changes), so only that tier's clips and sheets are made; the old
 atlas is served until the new one is committed. This version's clips
 have a keyframe every second, which earlier clips lack, so after upgrading
-every clip is made once more.
+every clip is made once more. An atlas made before poster sheets is made
+again the same way: every mosaic is reused (hard-linked), and only its
+poster sheets are made, a few seconds each.
 
 A clip or web copy that failed because the machine was short of something
 (tasks, memory, disk, file handles; ffmpeg killed) is tried again by
@@ -410,6 +440,15 @@ photos, shown by their first frame.
 
 ### In the browser
 
+- **Posters in the grid.** Where tiles are drawn from the 200 px tier, a
+  video's poster comes from its poster sheet (see the video atlas above),
+  fetched when a tile in the canvas buffer needs it (those with a tile on
+  screen first: the rest of the buffer, and the photos off screen, wait
+  for them), kept on the GPU as a texture while one does, and deleted
+  when none does; until it is there the tile shows the small still atlas,
+  as a photo waiting for its own file does. A video with no tile in h200,
+  one wider than 4:1 (shrunk in the mosaic), an atlas made before poster
+  sheets, or a sheet that cannot be loaded: the video's own `.h200.avif`.
 - **Grid.** Each mosaic sheet with a tile on screen plays in one hidden,
   muted, looping `<video>`; every new frame is uploaded to a WebGL texture
   and that sheet's tiles are drawn over their posters (the drawing buffer
@@ -594,7 +633,7 @@ the originals:
 <folder>/gg/atlas_<id>/               sprite atlases + imagemap for this build
 <folder>/gg/<video>.mp4.v100.mp4      a video's preview clip for one tier (atlas input)
 <folder>/gg/<video>.mp4.web.mp4       a video's playable copy
-<folder>/gg/video_<id>/               the video atlas: mosaic-h<H>-<N>.mp4 + _video.json
+<folder>/gg/video_<id>/               the video atlas: mosaic-h<H>-<N>.mp4, posters-h200-<N>-<B>.avif + _video.json
 <folder>/gg/_videos.json              what ffprobe said about each video, what is made
 <folder>/gg/_manifest.json            the committed listing a pageview renders from
 <folder>/gg/_sources.json             size and time of each photo at the last build
