@@ -848,6 +848,8 @@
     },
     // The grid's video sheets: which play, which have a frame on the GPU.
     movingTiles: function () { return movingTiles.stats(); },
+    // The poster sheets: on the GPU, loading, given up on.
+    posterSheets: function () { return posterSheets.stats(); },
     // The opened video (of the photo view or the player view), or null.
     // view: 'photo' or 'player'; controls: null without our controls (the
     // photo view); playButton: whether the photo view's is shown (null in
@@ -908,6 +910,7 @@
         var t = lastTileRects[i];
         if (t.y > bot) break;
         var best = bestTexturedPerImageTier(t.name);
+        if (!best && perImageTierOnGpu(t, 200)) best = 200;   // from its poster sheet
         if (!best) {
           var loc = spriteMeta.imageMap[t.name];
           var tiers = ['100', '50', '10', '5'];
@@ -942,8 +945,9 @@
           // Sharp: the tier this tile wants is on the GPU (a tile no tier
           // fits, a panorama, is as sharp as it gets once it is lit).
           var tileTier = perImageTierForTile(t, devicePixelRatio());
-          lit = bestTexturedPerImageTier(t.name) > 0 || pushAtlasFallback(new Map(), t, ['50', '10', '5']) > 0;
-          sharp = tileTier ? perImageTextures.has(t.name + '|' + tileTier) : lit;
+          var tierReady = !!tileTier && perImageTierOnGpu(t, tileTier);
+          lit = tierReady || bestTexturedPerImageTier(t.name) > 0 || pushAtlasFallback(new Map(), t, ['50', '10', '5']) > 0;
+          sharp = tileTier ? tierReady : lit;
         }
         if (sharp) r.sharp++;
         if (lit) r.lit++;
@@ -958,7 +962,7 @@
       for (var i = firstTileIndexAtOrBelow(bufferTop); i < lastTileRects.length; i++) {
         var t = lastTileRects[i];
         if (t.y > bufferTop + bufferH) break;
-        var done = perImageTextures.has(t.name + '|' + perImageTierForTile(t, devicePixelRatio())) ? 1 : 0;
+        var done = perImageTierOnGpu(t, perImageTierForTile(t, devicePixelRatio())) ? 1 : 0;
         r.bufferTotal++; r.bufferDone += done;
         if (t.y + t.h >= top && t.y <= bot) { r.visibleTotal++; r.visibleDone += done; }
       }
@@ -1233,10 +1237,14 @@
         _pumpPerImageQueue();
       });
   }
+  // While a poster sheet with tiles on screen is loading, tiles off screen
+  // wait: the sheet is one request against a dozen, and on a slow link it
+  // would get a dozenth of it while it holds the posters of a whole screen.
   function _pumpPerImageQueue() {
     if (!perImageQueue.length) return;
     perImageQueue.sort(function (a, b) { return a.priority - b.priority; });
     while (perImageInFlight.size < PER_IMAGE_MAX_INFLIGHT && perImageQueue.length) {
+      if (perImageQueue[0].priority > 0 && posterSheets.loadingForScreen()) return;
       _runPerImageJob(perImageQueue.shift());
     }
   }
@@ -2159,9 +2167,10 @@
       gridRenderer.drawStatic(batches);
       gridRenderer.drawDynamic(floorBatches);
     }
-    // Atlas mode doesn't use per-image bitmaps — release any leftovers.
+    // Atlas mode doesn't use per-image bitmaps or poster sheets — release any leftovers.
     warmPerImageNames = new Set();
     evictPerImage(new Set());
+    posterSheets.keepOnly(new Set());
   }
 
   function dropStaticBuffersOfPreviousAtlas(newKey) {
@@ -2173,9 +2182,148 @@
     }
   }
 
+  // ---- poster sheets ----------------------------------------------------
+  // At the h200 per-photo tier, a video's poster is cut from a poster sheet
+  // of the video atlas (lib/video_atlas.js, lib/poster_sheet.js): AVIFs
+  // beside each h200 mosaic, each a band of its rows, with every tile's
+  // poster at that tile's rectangle. A screen of video tiles is then a few
+  // files instead of one per video, and the poster is drawn from exactly
+  // the rectangle the moving picture will be, so nothing shifts when it
+  // starts to move. A video with no tile in that tier, a sheet without posters (an
+  // atlas made before them) or one that could not be loaded: the video's
+  // own h200 file, as for a photo. Photos never use these.
+  //
+  // A sheet is loaded when a tile in the canvas buffer needs it, uploaded
+  // as a texture (its bitmap closed at once, as for per-photo tiles), and
+  // deleted when no tile in the buffer needs it any more: the textures are
+  // the sheets the buffer spans, 6.4 MB for a full 3840x416 one.
+  var posterSheets = (function () {
+    var TIER = 200;
+    var atlas = window.videoAtlas && window.videoAtlas.tiers && window.videoAtlas.names ? window.videoAtlas : null;
+    var tier = atlas ? atlas.tiers['h' + TIER] : null;
+    var atlasIndexByName = new Map();
+    if (tier) atlas.names.forEach(function (name, index) { atlasIndexByName.set(name, index); });
+    var loads = new Map();   // texture key -> { ctrl, onScreen }, while fetching or decoding
+    var failed = new Set();  // texture keys given up on: their tiles use their own files
+
+    function textureKey(file) { return 'posters:' + file; }
+
+    // Where tile `name` is drawn from when it wants the per-photo tier
+    // tierH: { key, url, u0, v0, du, dv } (the texture and the tile's
+    // rectangle in it), or null for its own file. A video wider than 4:1
+    // is shrunk in the mosaic to 4:1 wide, shorter than the tier
+    // (lib/videos.js tileSize): its own file has more of its pixels.
+    function sourceFor(name, tierH) {
+      if (!tier || tierH !== TIER) return null;
+      var index = atlasIndexByName.get(name);
+      var rect = index === undefined ? null : tier.tiles[index];   // [sheetIndex, x, y, width, height]
+      if (!rect || rect[4] < TIER) return null;
+      var sheet = tier.sheets[rect[0]];
+      var band = sheet && sheet.posters ? bandOf(sheet.posters, rect[2]) : null;
+      if (!band || failed.has(textureKey(band.file))) return null;
+      return { key: textureKey(band.file),
+        url: folderURL + GG_DIR + '/' + encodeURIComponent(atlas.dir) + '/' + encodeURIComponent(band.file),
+        u0: rect[1] / sheet.width, v0: (rect[2] - band.y) / band.height, du: rect[3] / sheet.width, dv: rect[4] / band.height };
+    }
+
+    // The poster sheet of a mosaic's posters that covers pixel row y, or null.
+    function bandOf(bands, y) {
+      for (var i = 0; i < bands.length; i++) {
+        if (bands[i].y <= y && y < bands[i].y + bands[i].height) return bands[i];
+      }
+      return null;
+    }
+
+    // Every poster sheet's texture key, for freeing them.
+    var allKeys = [];
+    if (tier) tier.sheets.forEach(function (sheet) {
+      (sheet.posters || []).forEach(function (band) { allKeys.push(textureKey(band.file)); });
+    });
+
+    // Load the sheets the buffer's tiles are drawn from (wanted: texture
+    // key -> { source, onScreen }) that are not on the GPU: first those
+    // with a tile on screen, the others only once those are there, so on a
+    // slow link the screen's sheets do not share it with the rest of the
+    // buffer. The grid is drawn again as each arrives.
+    function loadFor(wanted) {
+      var missing = [];
+      wanted.forEach(function (want, key) { if (!gridRenderer.hasTexture(key)) missing.push(want); });
+      var forScreen = missing.filter(function (want) { return want.onScreen; });
+      (forScreen.length ? forScreen : missing).forEach(function (want) { load(want.source, want.onScreen); });
+    }
+
+    // Start loading the sheet of `source` unless it is on its way.
+    // onScreen: a tile on screen wants it, so the browser is asked to fetch
+    // it ahead of other requests and per-photo tiles off screen wait for it
+    // (loadingForScreen).
+    function load(source, onScreen) {
+      var loading = loads.get(source.key);
+      if (loading) { loading.onScreen = loading.onScreen || onScreen; return; }
+      var ctrl = new AbortController();
+      var job = { ctrl: ctrl, onScreen: onScreen };
+      loads.set(source.key, job);
+      var options = { credentials: 'same-origin', signal: ctrl.signal, priority: onScreen ? 'high' : 'low' };
+      withRetries(function () {
+        return fetchFromBuild(source.url, options)
+          .then(function (r) { return r.blob(); })
+          .then(function (b) { return ctrl.signal.aborted ? null : createImageBitmap(b); });
+      }, ctrl.signal).then(function (bitmap) {
+        if (loads.get(source.key) !== job) { closeBitmap(bitmap); return; }   // no longer wanted
+        loads.delete(source.key);
+        _pumpPerImageQueue();   // the tiles off screen it held back
+        if (!bitmap) return;
+        var uploaded = gridRenderer.uploadSprite(source.key, bitmap);
+        closeBitmap(bitmap);
+        // The GPU refused it (larger than it takes): the tiles' own files.
+        if (!uploaded && gridRenderer.available()) failed.add(source.key);
+        if (canvasEl) scheduleGridRedraw();
+      }, function () {
+        // Given up after the retries: the tiles' own files, from the next draw.
+        if (loads.get(source.key) === job) loads.delete(source.key);
+        failed.add(source.key);
+        _pumpPerImageQueue();
+        if (canvasEl) scheduleGridRedraw();
+      });
+    }
+
+    // Free every sheet (texture or load) whose key is not in keepKeys (a
+    // Set or a Map).
+    function keepOnly(keepKeys) {
+      loads.forEach(function (job, key) {
+        if (keepKeys.has(key)) return;
+        job.ctrl.abort();
+        loads.delete(key);
+      });
+      _pumpPerImageQueue();
+      allKeys.forEach(function (key) { if (!keepKeys.has(key)) gridRenderer.deleteTexture(key); });
+    }
+
+    function loadingForScreen() {
+      var any = false;
+      loads.forEach(function (job) { if (job.onScreen) any = true; });
+      return any;
+    }
+
+    // Test hook: the sheets on the GPU, loading, and given up on.
+    function stats() {
+      var onGpu = allKeys.filter(function (key) { return gridRenderer.hasTexture(key); });
+      return { onGpu: onGpu, loading: Array.from(loads.keys()), failed: Array.from(failed) };
+    }
+
+    return { sourceFor: sourceFor, loadFor: loadFor, keepOnly: keepOnly, loadingForScreen: loadingForScreen, stats: stats };
+  })();
+
+  // Whether tile t's texture at the per-photo tier tierH is on the GPU: its
+  // poster sheet's (posterSheets) or its own file's.
+  function perImageTierOnGpu(t, tierH) {
+    var poster = posterSheets.sourceFor(t.name, tierH);
+    return poster ? gridRenderer.hasTexture(poster.key) : perImageTextures.has(t.name + '|' + tierH);
+  }
+
   // Per-image mode: each tile in the buffer gets its own bitmap at the ideal
   // tier, with a small atlas as the instant placeholder. Batches are dynamic
   // and rebuilt only on edge crossings or bitmap arrivals, not per scroll event.
+  // (A video's poster at h200 comes from its poster sheet instead.)
   var drawnTierByName = new Map();  // per-image mode: tier height each buffered tile was last drawn at (test hook)
 
   function drawGridPerImage(W, dpr, scrollY, viewportH) {
@@ -2193,11 +2341,12 @@
     // smaller tiles (1.7 MB, 50 MB decoded, 1400 tiles) rarely beats it.
     function stepTierFor(tierH) { return tierH >= 800 ? 200 : 0; }
 
-    // Anything queued for a tile outside the buffer is stale (user scrolled past it).
+    // Anything queued for a tile outside the buffer is stale (user scrolled
+    // past it), and so is a video's own file where its poster sheet is used.
     var keepKeys = new Set();
     for (var k = 0; k < tilesInBuffer.length; k++) {
       if (!tileTiers[k]) continue;
-      keepKeys.add(tilesInBuffer[k].name + '|' + tileTiers[k]);
+      if (!posterSheets.sourceFor(tilesInBuffer[k].name, tileTiers[k])) keepKeys.add(tilesInBuffer[k].name + '|' + tileTiers[k]);
       if (stepTierFor(tileTiers[k])) keepKeys.add(tilesInBuffer[k].name + '|' + stepTierFor(tileTiers[k]));
     }
     cancelPerImageLoadsExcept(keepKeys);
@@ -2206,12 +2355,21 @@
 
     var batchAccum = new Map();
     var warmNames = new Set();
+    var posterSheetsWanted = new Map();   // texture key -> { source, onScreen }: the sheets the buffer's tiles are drawn from
     drawnTierByName = new Map();
     for (var ti = 0; ti < tilesInBuffer.length; ti++) {
       var t = tilesInBuffer[ti];
       var tierH = tileTiers[ti];
       var stepTier = stepTierFor(tierH);
       warmNames.add(t.name);
+      var poster = posterSheets.sourceFor(t.name, tierH);
+      if (poster) {
+        var onScreen = distanceFromViewport(t, scrollY, viewportH) === 0;
+        var wanted = posterSheetsWanted.get(poster.key);
+        posterSheetsWanted.set(poster.key, { source: poster, onScreen: onScreen || (!!wanted && wanted.onScreen) });
+        drawTileFromPosterSheet(batchAccum, t, tierH, poster);
+        continue;
+      }
       var loadedTiers = PER_IMAGE_TIERS.filter(function (h) { return h <= tierH; }).reverse();
       var loadedKey = bestLoadedPerImageKey(t.name, loadedTiers);
       var drawnTier;
@@ -2243,8 +2401,21 @@
     }
     warmPerImageNames = warmNames;
     evictPerImage(warmNames);
+    posterSheets.keepOnly(posterSheetsWanted);
+    posterSheets.loadFor(posterSheetsWanted);
 
     if (gridRenderer.beginFrame(W, bufferH, dpr, bufferTop - glOriginY)) gridRenderer.drawDynamic(batchesFromAccum(batchAccum));
+  }
+
+  // A video tile at the poster sheets' tier: from its sheet once that is on
+  // the GPU (posterSheets.loadFor), from the small atlas until then.
+  function drawTileFromPosterSheet(batchAccum, t, tierH, poster) {
+    if (gridRenderer.hasTexture(poster.key)) {
+      pushBatch(batchAccum, poster.key, t.x, t.y, t.w, t.h, poster.u0, poster.v0, poster.du, poster.dv);
+      drawnTierByName.set(t.name, tierH);
+    } else {
+      drawnTierByName.set(t.name, pushAtlasFallback(batchAccum, t, ['50', '10', '5']));
+    }
   }
 
   // The per-photo tier for tile `t`: the smallest tier that covers the height
