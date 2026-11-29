@@ -2818,8 +2818,13 @@
     // moving tiles, this fork's point, would never be seen. An opened video
     // still does not start by itself under it (setMainVideoSource).
     function motionAllowed() {
-      return !!canvasEl && focusedIdx === 0 && gridRenderer.available() && document.visibilityState !== 'hidden';
+      return !!canvasEl && focusedIdx === 0 && gridRenderer.available() && document.visibilityState !== 'hidden' && !leaving;
     }
+
+    // The page is being left (mediaOfThePage below): nothing plays or is
+    // created until it is back.
+    var leaving = false;
+    function setLeaving(value) { leaving = value; }
 
     // ---- what the buffer shows ----
 
@@ -3106,7 +3111,7 @@
     // covers it) and so is the page. As for the grid, not gated on
     // prefers-reduced-motion (see motionAllowed).
     function stripMotionAllowed() {
-      return focusedIdx > 0 && !!filmstripEl && !playerViewShown() && document.visibilityState !== 'hidden';
+      return focusedIdx > 0 && !!filmstripEl && !playerViewShown() && document.visibilityState !== 'hidden' && !leaving;
     }
 
     // tiles: the strip's tiles in view, [{ name, w, h }] in CSS px.
@@ -3416,7 +3421,7 @@
         textureBytes: textureBytes, uploads: counters.uploads, uploadMs: counters.uploadMs, drawMs: counters.drawMs };
     }
 
-    return { afterGridDraw: afterGridDraw, onScroll: onScroll, pauseAll: pauseAll,
+    return { setLeaving: setLeaving, afterGridDraw: afterGridDraw, onScroll: onScroll, pauseAll: pauseAll,
       releaseAll: releaseAll, forgetTextures: forgetTextures, showStrip: showStrip, stripFrameOf: stripFrameOf, leaveStrip: leaveStrip,
       stats: stats };
   })();
@@ -5618,6 +5623,95 @@
   // fragment shows the grid at the default zoom. Zoom levels are checked
   // first; photo names always carry an extension, so they cannot collide
   // with them.
+  // ---- leaving the page ----
+  // Every media element of the page is emptied when the page is left: the
+  // grid's sheets and web copies, the film strip's sheets (all through
+  // movingTiles) and the opened video (the photo view's preview or the
+  // player's film). An element emptied as the page goes, in pagehide or
+  // visibilitychange, has not cancelled its request when the page is
+  // frozen into the back/forward cache (the cancel is a task that never
+  // runs there), and the request stays open, unread: over HTTP/2 its bytes
+  // count against the connection's receive window, and two left pages stop
+  // every response of the site until the server gives up on them. In
+  // beforeunload, which comes before the navigation is committed, there is
+  // time for the cancel. pagehide does the same where beforeunload does not
+  // come.
+  //
+  // The page comes back from the back/forward cache (pageshow, persisted)
+  // as it was left: the grid's sheets play again; the photo view's preview
+  // plays again from where it was; the player's film waits, paused, where
+  // it was (a film starting by itself, with sound, on Back would surprise,
+  // and the browser may refuse it). A navigation called off after
+  // beforeunload (a link that turns out to be a download, the visitor
+  // stopping it) leaves the page as it is: its media come back at the
+  // visitor's next click or key, or after
+  // RESTORE_AFTER_CANCELLED_MS.
+  var mediaOfThePage = (function () {
+    var RESTORE_AFTER_CANCELLED_MS = 5000;
+    var released = false;
+    var openedVideoState = null;   // { opened, src, time, paused } of the opened video
+    var restoreTimer = null;
+
+    function release() {
+      if (released) return;
+      released = true;
+      movingTiles.setLeaving(true);
+      movingTiles.releaseAll();
+      openedVideoState = null;
+      if (mainVideo && mainVideo.element.getAttribute('src')) {
+        var element = mainVideo.element;
+        openedVideoState = { opened: mainVideo, src: element.getAttribute('src'), time: element.currentTime, paused: element.paused };
+        element.pause();
+        element.removeAttribute('src');
+        element.load();
+      }
+    }
+
+    function restore() {
+      if (restoreTimer) { clearTimeout(restoreTimer); restoreTimer = null; }
+      if (!released) return;
+      released = false;
+      movingTiles.setLeaving(false);
+      var state = openedVideoState;
+      openedVideoState = null;
+      if (state && mainVideo === state.opened) {
+        var element = state.opened.element;
+        element.src = state.src;
+        element.currentTime = state.time;
+        if (state.opened.view === 'photo' && !state.paused) {
+          var playing = element.play();
+          if (playing && playing.catch) playing.catch(function () {});
+        }
+      }
+      if (canvasEl) scheduleGridRedraw();
+      if (filmstripEl) scheduleFilmstripRedraw();
+    }
+
+    function onBeforeUnload() {
+      release();
+      if (restoreTimer) clearTimeout(restoreTimer);
+      restoreTimer = setTimeout(restore, RESTORE_AFTER_CANCELLED_MS);
+    }
+
+    // The visitor uses the page again: the navigation was called off.
+    function onVisitorInput() {
+      if (released) restore();
+    }
+
+    function listen() {
+      window.addEventListener('beforeunload', onBeforeUnload);
+      window.addEventListener('pagehide', release);
+      window.addEventListener('pageshow', function (event) { if (event.persisted) restore(); });
+      // A click or a key, not a scroll: a visitor may scroll while the
+      // next page is on its way, and that must not start the media again.
+      ['pointerdown', 'keydown'].forEach(function (name) {
+        window.addEventListener(name, onVisitorInput, { capture: true, passive: true });
+      });
+    }
+
+    return { listen: listen, release: release, restore: restore, released: function () { return released; } };
+  })();
+
   function refreshfromhash() {
     var playerName = playerLinkName();
     if (playerName !== null) { showPlayerFromLink(playerName); return; }
@@ -5880,6 +5974,7 @@
     var _thumbsForInit = document.getElementById('thumbs');
     if (_thumbsForInit) { _thumbsForInit.tabIndex = -1; _thumbsForInit.focus({ preventScroll: true }); }
     window.addEventListener('hashchange', refreshfromhash);
+    mediaOfThePage.listen();
     // Programmatic key handlers; inline onkey* attributes hit a race with the
     // IIFE's window.* exports on Safari.
     window.addEventListener('keydown', keycheck);
