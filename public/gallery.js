@@ -2781,7 +2781,16 @@
       'requestVideoFrameCallback' in HTMLVideoElement.prototype;
 
     var players = new Map();       // sheet key ('h100:0') -> player, playing or paused
-    var failedSheets = new Set();  // sheets that could not play: posters for the page's life
+    // A sheet that could not play is tried again after a while, each time
+    // after a longer wait: most failures pass (a request cut by a proxy or
+    // a server restart, a connection that stalled for a while, a refused
+    // play()). After the last wait it stays posters for the page's life, so
+    // a file that cannot be played costs a few requests, not one a scroll.
+    var RETRY_AFTER_MS = [2000, 10000, 30000];
+    // Sheet key -> { failures, retryAt }: until performance.now() reaches
+    // retryAt (Infinity: never) the sheet's tiles stay posters. A sheet
+    // that shows a frame is forgotten here, so a later failure starts over.
+    var failedSheets = new Map();
     // Per sheet with a tile in the canvas buffer, from the last full draw:
     // sheet key -> { tiles: [layout rects], instances: Float32Array }.
     var sheetsInBuffer = new Map();
@@ -2794,6 +2803,11 @@
     var framePumpRaf = null;       // without requestVideoFrameCallback: one loop for all sheets
     var counters = { uploads: 0, uploadMs: 0, drawMs: 0, drawCalls: 0, collects: 0 };
     var staticBufferKeys = [];     // the GPU instance buffers of sheetsInBuffer
+
+    function sheetMayPlay(key) {
+      var failure = failedSheets.get(key);
+      return !failure || performance.now() >= failure.retryAt;
+    }
 
     function sheetKey(tierHeight, sheetIndex) { return 'h' + tierHeight + ':' + sheetIndex; }
     function webCopyKey(name) { return 'web:' + name; }
@@ -3065,7 +3079,7 @@
     // The sheets that may play, from sheet key -> tiles in view: the ones
     // with the most tiles, at most MAX_PLAYING_SHEETS, none that failed.
     function sheetsWithMostTiles(counts) {
-      return Array.from(counts.keys()).filter(function (key) { return !failedSheets.has(key); })
+      return Array.from(counts.keys()).filter(sheetMayPlay)
         .sort(function (a, b) { return counts.get(b) - counts.get(a); })
         .slice(0, MAX_PLAYING_SHEETS);
     }
@@ -3167,7 +3181,7 @@
       var candidates = [];
       onScreen.forEach(function (item) {
         var key = webCopyKey(item.t.name);
-        if (!sheetsInBuffer.has(key) || failedSheets.has(key)) return;
+        if (!sheetsInBuffer.has(key) || !sheetMayPlay(key)) return;
         var dx = item.t.x + item.t.w / 2 - centreX, dy = item.t.y + item.t.h / 2 - centreY;
         candidates.push({ key: key, distance: dx * dx + dy * dy });
       });
@@ -3287,10 +3301,23 @@
       player.hasFrame = false;
     }
 
-    function failPlayer(player) {
+    // permanent: trying again cannot help (the GPU refused the size).
+    function failPlayer(player, permanent) {
       if (player.released) return;
-      failedSheets.add(player.key);
+      var failure = failedSheets.get(player.key) || { failures: 0, retryAt: 0 };
+      failure.failures++;
+      var wait = permanent ? undefined : RETRY_AFTER_MS[failure.failures - 1];
+      failure.retryAt = wait === undefined ? Infinity : performance.now() + wait;
+      failedSheets.set(player.key, failure);
       releasePlayer(player);
+      if (wait !== undefined) setTimeout(retryFailedSheets, wait);
+    }
+
+    // A failed sheet's wait is over: the next full draw of the grid or the
+    // strip decides again what plays.
+    function retryFailedSheets() {
+      if (canvasEl) scheduleGridRedraw();
+      if (filmstripEl) scheduleFilmstripRedraw();
     }
 
     // ---- frames ----
@@ -3338,6 +3365,7 @@
 
     function showCurrentFrame(player) {
       var video = player.video;
+      failedSheets.delete(player.key);   // it plays: a later failure is tried again from the start
       if (stripShown) {
         // The strip draws from the element itself: no upload, one paint.
         player.lastUploadedTime = video.currentTime;
@@ -3349,7 +3377,7 @@
       var started = performance.now();
       if (!gridRenderer.uploadFrame(textureKeyOf(player.key), video, video.videoWidth, video.videoHeight)) {
         // The GPU cannot take a texture this size: posters.
-        if (gridRenderer.available()) failPlayer(player);
+        if (gridRenderer.available()) failPlayer(player, true);
         return;
       }
       var uploaded = performance.now();
@@ -3412,7 +3440,7 @@
       stripSources.forEach(function (source, name) {
         if (stripFrameOf(name)) stripDrawn.push({ name: name, source: source.key });
       });
-      return { players: list, failed: Array.from(failedSheets), sheetsInBuffer: Array.from(sheetsInBuffer.keys()),
+      return { players: list, failed: Array.from(failedSheets.keys()).filter(function (key) { return !sheetMayPlay(key); }), sheetsInBuffer: Array.from(sheetsInBuffer.keys()),
         strip: { shown: stripShown, tier: stripTier, drawn: stripDrawn },
         drawn: drawnTilesOnScreen(),
         idealTier: idealTier, chosenTier: chosenTier, upscaleTolerance: UPSCALE_TOLERANCE,
