@@ -453,10 +453,11 @@ photos, shown by their first frame.
   muted, looping `<video>`; every new frame is uploaded to a WebGL texture
   and that sheet's tiles are drawn over their posters (the drawing buffer
   is kept, so a frame does not redraw the grid; a frame is one draw call
-  per sheet). Pixels are never stretched, as for stills: one tier serves
-  every tile in view, the smallest at least as tall as the tallest video
-  tile on screen in device pixels (10% tolerated, since justified rows are
-  never exactly a tier's height), scaled down, at most 4x. A video with
+  per sheet). One tier serves every tile in view: the smallest at least
+  as tall as the zoom level's rows in device pixels, scaled down, at most
+  4x. Widening a row to fill the window (1.5 times at most) does not
+  change the tier, so `#size5` is always h400, drawn up to 1.5 times its
+  size; `#fit` may take a tier up to 10% shorter than its rows. A video with
   no tile in that tier (its own picture is smaller) plays the tallest
   tier it has, all the pixels it has; its sheets count toward the 4. A
   tile taller than every tier plays its web copy instead, muted and

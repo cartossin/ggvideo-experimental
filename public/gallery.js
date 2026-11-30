@@ -2694,7 +2694,7 @@
   // A new frame does not redraw the grid: the drawing buffer is preserved,
   // so only that sheet's tiles are drawn again over the last full frame.
   //
-  // A tile taller than every tier (#size6, a big screen at #size5) plays
+  // A tile at a zoom level taller than every tier (#size6) plays
   // its video's own web copy instead (gg/<name>.web.mp4, up to 1080p): one
   // muted <video> per tile, looping the same first loopSeconds the mosaics
   // show, uploaded and drawn exactly like a sheet with a single tile whose
@@ -2740,15 +2740,14 @@
     // included: a decoder and a texture each, and a full 4K sheet's texture
     // alone is 33 MB.
     var MAX_PLAYING_SHEETS = 4;
-    // How much larger than its tier a tile may be drawn (device px). The
-    // rule, as for stills: never stretch pixels; take the smallest tier at
-    // least as tall as the tile and scale it down. A tenth is tolerated
-    // because rows are justified to the window's width, so a row's height
-    // is never exactly a tier's: without it a row 5% taller than h200
-    // would take h400, four times the pixels to decode and a quarter of
-    // the tiles per sheet, for detail a 10% enlargement of a CRF 26 mosaic
-    // (4:2:0, already softer than its pixel count) does not show. (Stills
-    // use TIER_UPSCALE_ALLOWED, 1.3; that is too loose for this rule.)
+    // How much taller than a tier the zoom level's row height may be and
+    // still take that tier (device px; see heightNeeded). The rule: take
+    // the smallest tier at least as tall as the level's rows and scale it
+    // down. A tenth is tolerated for #fit, whose row height is whatever
+    // fills the window: a row 5% taller than h200 would otherwise take
+    // h400, four times the pixels to decode and a quarter of the tiles
+    // per sheet, for detail a 10% enlargement of a CRF 26 mosaic (4:2:0,
+    // already softer than its pixel count) does not show.
     var UPSCALE_TOLERANCE = 1.1;
     // The server shrinks a video wider than 4:1 to 4:1 wide in every tier
     // (lib/videos.js tileSize), so such a tile's picture is only 4 times
@@ -2817,8 +2816,7 @@
 
     // The tier for a tile drawn deviceH pixels tall: the smallest at
     // least that tall (give or take UPSCALE_TOLERANCE), scaled down. null
-    // when the tile is taller than every tier: no mosaic is drawn
-    // stretched.
+    // when it is taller than every tier: such a tile plays its web copy.
     function tierForTileHeight(deviceH) {
       for (var i = 0; i < tierHeights.length; i++) {
         if (tierHeights[i] * UPSCALE_TOLERANCE >= deviceH) return tierHeights[i];
@@ -2842,13 +2840,21 @@
 
     // ---- what the buffer shows ----
 
-    // The tier height a tile needs to be drawn without stretching: its
-    // height in device px, or a quarter of its width for one wider than 4:1.
-    function heightNeeded(t, dpr) { return Math.max(t.h, t.w / WIDEST_TILE_ASPECT) * dpr; }
+    // The tier height a tile needs: its height in device px (a quarter of
+    // its width for one wider than 4:1) at the zoom level's own row height,
+    // before the row was widened to fill the window. A zoom level means a
+    // tier (#size5 is h400), and the widening, 1.5 times at most
+    // (finalizeRow), does not change it: the sprite atlases follow the
+    // level's row height the same way. A row made smaller (the last one)
+    // counts at the size it is drawn.
+    function heightNeeded(t, dpr) {
+      var widening = Math.max(1, t.h / currentRowHeight);
+      return Math.max(t.h, t.w / WIDEST_TILE_ASPECT) / widening * dpr;
+    }
 
     // Whether a tile drawn t.h CSS px tall is drawn from tierHeight at all:
-    // not shrunk more than MAX_MINIFICATION, and not taller than every
-    // tier (those are never stretched). rect is the tile's rectangle in
+    // not shrunk more than MAX_MINIFICATION, and not at a zoom level
+    // taller than every tier. rect is the tile's rectangle in
     // that tier, absent for a video the tier does not have.
     function movesAt(t, rect, tierHeight, dpr) {
       var deviceH = t.h * dpr;
