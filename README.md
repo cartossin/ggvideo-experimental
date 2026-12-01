@@ -473,7 +473,11 @@ photos, shown by their first frame.
   video; a scroll would begin one for every tile it passes). Only as a degraded case,
   when the tiles on screen are spread over more than 4 sheets of the
   right tier, a smaller tier plays. A sheet off screen pauses at once and
-  is freed after 15 s. Opening the player view frees every sheet at once:
+  is freed after 15 s. Every preview is on one clock, started with the
+  page's first: a sheet or web copy that starts playing starts where the
+  clock is in the loop, not at 0, so scrolling to other sheets or changing
+  size shows the same moment everywhere, as if all of them had been
+  playing; one that slips is brought back by playing 10% faster or slower. Opening the player view frees every sheet at once:
   a paused sheet still being fetched keeps downloading, and on a slow
   link that takes the film's bandwidth and holds up its seeks. Posters stay where nothing plays: tiles under a
   quarter of the smallest tier, a hidden page, the photo view, a video not
