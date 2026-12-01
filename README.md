@@ -477,7 +477,10 @@ photos, shown by their first frame.
   page's first: a sheet or web copy that starts playing starts where the
   clock is in the loop, not at 0, so scrolling to other sheets or changing
   size shows the same moment everywhere, as if all of them had been
-  playing; one that slips is brought back by playing 10% faster or slower. Opening the player view frees every sheet at once:
+  playing; one that slips is brought back by its speed, to within half a
+  frame. A video opened in the photo view joins the same clock, at the
+  moment its tile was showing; the player view starts a video at its
+  beginning. Opening the player view frees every sheet at once:
   a paused sheet still being fetched keeps downloading, and on a slow
   link that takes the film's bandwidth and holds up its seeks. Posters stay where nothing plays: tiles under a
   quarter of the smallest tier, a hidden page, the photo view, a video not

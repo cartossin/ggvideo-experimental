@@ -955,6 +955,11 @@
   // Test hook for the headless memory harness (counts live bitmap refs per
   // atlas tier). A reference to existing state, no per-frame cost.
   window.__memdbg = {
+    // The previews' clock in seconds; with an argument, sets it first.
+    previewClock: function (seconds) {
+      if (seconds !== undefined) previewClock.setSeconds(seconds);
+      return previewClock.seconds();
+    },
     spriteRefCount: function (atlasH) {
       var arr = atlasBitmapsSync[String(atlasH)] || [];
       var n = 0;
@@ -984,6 +989,7 @@
       var element = mainVideo.element;
       return { view: mainVideo.view, name: mainVideo.name, src: element.getAttribute('src'), currentTime: element.currentTime,
         paused: element.paused, muted: element.muted, loop: element.loop, preload: element.preload,
+        behindClock: mainVideo.clock ? mainVideo.clock.behind : null, rate: element.playbackRate,
         poster: element.poster, nativeControls: element.controls,
         controls: mainVideo.controls ? mainVideo.controls.state() : null,
         playButton: mainVideo.playButton ? !mainVideo.playButton.hidden : null,
@@ -2810,6 +2816,87 @@
       setShown: setShown };
   })();
 
+  // ---- one clock for every preview ------------------------------------
+  //
+  // Every moving preview shows the same moment of its loop: the grid's
+  // tiles, whichever sheet or web copy each is drawn from and whenever
+  // that started, the film strip's, and the photo view's video. A sheet
+  // that comes on screen while the others are at 0:40 starts at 0:40, so
+  // does the tier a change of size switches to, and so does a video opened
+  // in the photo view. (Each used to start at 0, so scrolling or zooming
+  // restarted what was on screen, sheet by sheet.) The player view is not
+  // a preview: a video opened there starts at its beginning.
+  //
+  // The clock starts with the first preview of the page and is never
+  // stopped; a video's place in it is the clock modulo its loop's length.
+  // A playing video is kept on it by its speed, frame by frame, measured
+  // on the frame it is showing (not the element's time, which runs ahead
+  // of the picture by the decoding delay): faster or slower in proportion
+  // to how far off it is, up to MAX_RATE_CHANGE, until it is within
+  // TOLERANCE_S, half a frame. It starts late by however long its first
+  // frames took to arrive, and is back within about a second. Only one
+  // further off than SEEK_BEYOND_S is moved there with a seek, and not
+  // again within SEEK_EVERY_MS, so a device that cannot keep up is not
+  // made to seek over and over.
+  //
+  //   previewClock.follower()   the state one video keeps: { lastSeekAt,
+  //                             behind: seconds its last frame was behind }
+  //   previewClock.seek(video, loopLength, follower)       to the clock, now
+  //   previewClock.seekIfOff(video, loopLength, follower)  the same, if it is not there
+  //   previewClock.keep(video, loopLength, mediaTime, follower)   on every frame
+  var previewClock = (function () {
+    var TOLERANCE_S = 0.02;
+    // The speed changes by RATE_PER_SECOND_OFF for each second it is off,
+    // at most MAX_RATE_CHANGE: 0.25 s behind plays at 1.5x and is back in
+    // about a second.
+    var RATE_PER_SECOND_OFF = 2;
+    var MAX_RATE_CHANGE = 0.5;
+    var SEEK_BEYOND_S = 2;
+    var SEEK_EVERY_MS = 5000;
+    var startedAt = null;
+    function seconds() {
+      if (startedAt === null) startedAt = performance.now();
+      return (performance.now() - startedAt) / 1000;
+    }
+    function timeIn(loopLength) { return seconds() % loopLength; }
+    // Test hook: the clock reads `value` seconds now, and runs on from there.
+    function setSeconds(value) { startedAt = performance.now() - value * 1000; }
+    // How far behind the clock the frame at mediaTime is, in seconds
+    // (negative: ahead), the short way round the loop.
+    function behind(loopLength, mediaTime) {
+      var by = (timeIn(loopLength) - mediaTime) % loopLength;
+      if (by > loopLength / 2) by -= loopLength;
+      if (by < -loopLength / 2) by += loopLength;
+      return by;
+    }
+    function follower() { return { lastSeekAt: 0, behind: 0 }; }
+    function seek(video, loopLength, state) {
+      state.lastSeekAt = performance.now();
+      video.currentTime = timeIn(loopLength);
+    }
+    function seekIfOff(video, loopLength, state) {
+      if (Math.abs(behind(loopLength, video.currentTime)) > TOLERANCE_S) seek(video, loopLength, state);
+    }
+    function keep(video, loopLength, mediaTime, state) {
+      // Past the end of its loop (a video longer than the loop plays on):
+      // back into it at once. behind() would not see it, a whole loop off.
+      if (mediaTime >= loopLength) {
+        if (!video.seeking) seek(video, loopLength, state);
+        return;
+      }
+      var by = behind(loopLength, mediaTime);
+      state.behind = by;
+      var rate = 1;
+      if (Math.abs(by) > SEEK_BEYOND_S) {
+        if (performance.now() - state.lastSeekAt > SEEK_EVERY_MS && !video.seeking) seek(video, loopLength, state);
+      } else if (Math.abs(by) > TOLERANCE_S) {
+        rate = 1 + Math.max(-MAX_RATE_CHANGE, Math.min(MAX_RATE_CHANGE, by * RATE_PER_SECOND_OFF));
+      }
+      if (video.playbackRate !== rate) video.playbackRate = rate;
+    }
+    return { seconds: seconds, setSeconds: setSeconds, behind: behind, follower: follower, seek: seek, seekIfOff: seekIfOff, keep: keep };
+  })();
+
   // ---- moving tiles (the video atlas) ----------------------------------
   // The files are described at the top of lib/video_atlas.js. The preview
   // clips of a folder's videos are laid out in a few mosaic videos per tier
@@ -3429,43 +3516,18 @@
       var player = { key: key, video: video, wanted: false, hasFrame: false, released: false,
         frameRequest: null, lastUploadedTime: -1, pausedAt: 0, releaseTimer: null,
         knownDuration: isWebCopyKey(key) ? window.videos[videoNameOfWebCopyKey(key)].duration : 0,
-        lastClockSeekAt: 0 };
+        clock: previewClock.follower() };
       // A sheet that cannot be fetched or decoded shows posters; it is not
       // asked for again, so a failure costs one request, not one per frame.
       video.addEventListener('error', function () { failPlayer(player); });
       video.src = entry.webName ? webCopyURL(entry.webName, entry.webVersion) : sheetURL(entry.sheet);
       // It starts where the clock is, not at 0: set before the file's
       // header is here, the time is where the element starts playing.
-      seekToClock(player);
+      previewClock.seek(video, loopLengthOf(player), player.clock);
       players.set(key, player);
       return player;
     }
 
-    // ---- one clock for every preview ----
-    //
-    // Every moving tile shows the same moment of its loop, whichever sheet
-    // or web copy it is drawn from and whenever that started: a sheet that
-    // comes on screen while the others are at 0:40 starts at 0:40, and so
-    // does the tier a change of size switches to. (Each used to start at 0,
-    // so scrolling or zooming restarted what was on screen, sheet by sheet.)
-    // The clock starts with the first player of the page and is never
-    // stopped; a player's place in it is the clock modulo its loop.
-    //
-    // A playing video is kept on it by its speed, which nobody sees in a
-    // silent loop: a little faster or slower while it is more than
-    // CLOCK_TOLERANCE_S off (it starts late by however long its first
-    // frames took to arrive). Only one further off than CLOCK_SEEK_BEYOND_S
-    // is moved there with a seek, and not again within CLOCK_SEEK_EVERY_MS,
-    // so a device that cannot keep up is not made to seek over and over.
-    var CLOCK_TOLERANCE_S = 0.05;
-    var CLOCK_CATCH_UP_RATE = 0.1;       // 10% faster or slower
-    var CLOCK_SEEK_BEYOND_S = 2;
-    var CLOCK_SEEK_EVERY_MS = 5000;
-    var clockStartedAt = null;
-    function previewClock() {
-      if (clockStartedAt === null) clockStartedAt = performance.now();
-      return (performance.now() - clockStartedAt) / 1000;
-    }
     // The length of a player's loop in seconds: a sheet's whole length, a
     // web copy's first loopSeconds (or all of a shorter one).
     function loopLengthOf(player) {
@@ -3473,38 +3535,13 @@
       if (isWebCopyKey(player.key)) return duration > 0 ? Math.min(duration, loopSeconds) : loopSeconds;
       return duration > 0 ? duration : loopSeconds;
     }
-    function clockTimeFor(player) { return previewClock() % loopLengthOf(player); }
-    function seekToClock(player) {
-      player.lastClockSeekAt = performance.now();
-      player.video.currentTime = clockTimeFor(player);
-    }
-    // How far behind the clock the frame at mediaTime is, in seconds
-    // (negative: ahead), the short way round the loop.
-    function behindClock(player, mediaTime) {
-      var length = loopLengthOf(player);
-      var behind = (clockTimeFor(player) - mediaTime) % length;
-      if (behind > length / 2) behind -= length;
-      if (behind < -length / 2) behind += length;
-      return behind;
-    }
-    function keepOnClock(player, mediaTime) {
-      var video = player.video;
-      var behind = behindClock(player, mediaTime);
-      var rate = 1;
-      if (Math.abs(behind) > CLOCK_SEEK_BEYOND_S) {
-        if (performance.now() - player.lastClockSeekAt > CLOCK_SEEK_EVERY_MS && !video.seeking) seekToClock(player);
-      } else if (Math.abs(behind) > CLOCK_TOLERANCE_S) {
-        rate = behind > 0 ? 1 + CLOCK_CATCH_UP_RATE : 1 - CLOCK_CATCH_UP_RATE;
-      }
-      if (video.playbackRate !== rate) video.playbackRate = rate;
-    }
 
     function playPlayer(player) {
       if (player.releaseTimer) { clearTimeout(player.releaseTimer); player.releaseTimer = null; }
       if (player.wanted) return;
       player.wanted = true;
       // A sheet kept paused is behind by as long as it was paused.
-      if (player.pausedAt && Math.abs(behindClock(player, player.video.currentTime)) > CLOCK_TOLERANCE_S) seekToClock(player);
+      if (player.pausedAt) previewClock.seekIfOff(player.video, loopLengthOf(player), player.clock);
       var playing = player.video.play();
       if (playing && playing.catch) {
         playing.catch(function (error) {
@@ -3584,7 +3621,7 @@
       player.frameRequest = null;
       if (!player.wanted) return;
       showCurrentFrame(player);
-      keepOnClock(player, metadata ? metadata.mediaTime : player.video.currentTime);
+      previewClock.keep(player.video, loopLengthOf(player), metadata ? metadata.mediaTime : player.video.currentTime, player.clock);
       requestFrames(player);
     }
 
@@ -3597,7 +3634,7 @@
         if (!player.wanted) return;
         anyPlaying = true;
         if (player.video.currentTime !== player.lastUploadedTime) showCurrentFrame(player);
-        keepOnClock(player, player.video.currentTime);
+        previewClock.keep(player.video, loopLengthOf(player), player.video.currentTime, player.clock);
       });
       if (anyPlaying) framePumpRaf = requestAnimationFrame(pumpFramesWithoutCallback);
     }
@@ -3670,7 +3707,7 @@
       var textureBytes = 0;
       players.forEach(function (player, key) {
         list.push({ key: key, playing: player.wanted, paused: player.video.paused, hasFrame: player.hasFrame,
-          time: player.video.currentTime, behindClock: behindClock(player, player.video.currentTime),
+          time: player.video.currentTime, behindClock: player.clock.behind,
           rate: player.video.playbackRate, loop: loopLengthOf(player) });
         if (player.hasFrame) textureBytes += player.video.videoWidth * player.video.videoHeight * 4;
       });
@@ -3679,7 +3716,7 @@
       stripSources.forEach(function (source, name) {
         if (stripFrameOf(name)) stripDrawn.push({ name: name, source: source.key });
       });
-      return { clock: previewClock(), players: list, failed: Array.from(failedSheets.keys()).filter(function (key) { return !sheetMayPlay(key); }), sheetsInBuffer: Array.from(sheetsInBuffer.keys()),
+      return { clock: previewClock.seconds(), players: list, failed: Array.from(failedSheets.keys()).filter(function (key) { return !sheetMayPlay(key); }), sheetsInBuffer: Array.from(sheetsInBuffer.keys()),
         strip: { shown: stripShown, tier: stripTier, drawn: stripDrawn },
         drawn: drawnTilesOnScreen(),
         idealTier: idealTier, chosenTier: chosenTier, upscaleTolerance: UPSCALE_TOLERANCE,
@@ -5352,8 +5389,8 @@
     // any play(), which is what lets it start by itself.
     element.defaultMuted = true;
     element.muted = true;
-    // loop for a video shorter than the preview; a longer one goes back
-    // to the start once past PREVIEW_LOOP_SECONDS.
+    // loop for a video shorter than the preview; a longer one is taken
+    // back to the start by the clock once past PREVIEW_LOOP_SECONDS.
     element.loop = true;
     // Only what the first frame needs until it plays: flipping through
     // items does not download each one ahead.
@@ -5369,12 +5406,32 @@
     var opened = openedVideo('photo', name, element, box);
     opened.playButton = playButton;
     opened.autoplay = true;
-    element.addEventListener('timeupdate', function () {
-      if (element.currentTime >= PREVIEW_LOOP_SECONDS) element.currentTime = 0;
-    });
+    // On the previews' clock, like the tile it was opened from: it starts
+    // at the moment the grid is showing (setMainVideoSource) and is kept
+    // there; past the end of its loop that is the loop's start again.
+    opened.clock = previewClock.follower();
+    if ('requestVideoFrameCallback' in element) {
+      var onPreviewFrame = function (now, metadata) {
+        if (mainVideo !== opened) return;
+        previewClock.keep(element, previewLoopLength(name), metadata.mediaTime, opened.clock);
+        element.requestVideoFrameCallback(onPreviewFrame);
+      };
+      element.requestVideoFrameCallback(onPreviewFrame);
+    } else {
+      element.addEventListener('timeupdate', function () {
+        previewClock.keep(element, previewLoopLength(name), element.currentTime, opened.clock);
+      });
+    }
     playButton.addEventListener('click', function () { openPlayerFromPhotoView(name); });
     placeMainVideo();
     startMainVideo();
+  }
+
+  // The length of the photo view's loop of a video: its first
+  // PREVIEW_LOOP_SECONDS, or all of a shorter one.
+  function previewLoopLength(name) {
+    var duration = window.videos[name].duration;
+    return duration > 0 ? Math.min(duration, PREVIEW_LOOP_SECONDS) : PREVIEW_LOOP_SECONDS;
   }
 
   function createMainVideoElement(className) {
@@ -5550,6 +5607,9 @@
     mainVideo.note.hidden = true;
     if (mainVideo.playButton) mainVideo.playButton.hidden = false;
     element.src = url;
+    // The photo view's video starts where the previews' clock is; the
+    // player view's at its beginning.
+    if (mainVideo.view === 'photo') previewClock.seek(element, previewLoopLength(mainVideo.name), mainVideo.clock);
     // A browser that does not let a page start playing (no recent click,
     // or a policy) refuses play(), and the poster and the controls (or the
     // play button) wait for a click.
