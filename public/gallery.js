@@ -2834,13 +2834,17 @@
   // of the picture by the decoding delay): faster or slower in proportion
   // to how far off it is, up to MAX_RATE_CHANGE, until it is within
   // TOLERANCE_S, half a frame. It starts late by however long its first
-  // frames took to arrive, and is back within about a second. Only one
-  // further off than SEEK_BEYOND_S is moved there with a seek, and not
-  // again within SEEK_EVERY_MS, so a device that cannot keep up is not
-  // made to seek over and over.
+  // frames took to arrive, and is back within about a second. One further
+  // off than SEEK_BEYOND_S is moved there with a seek instead, aimed
+  // SEEK_LEAD_S ahead for the time the seek takes: as soon as
+  // SEEK_AGAIN_WHILE_STARTING_MS after the last while it has not been on
+  // the clock yet (a slow start leaves it a second or two behind), then
+  // not again within SEEK_EVERY_MS, so a device that cannot keep up is
+  // not made to seek over and over.
   //
   //   previewClock.follower()   the state one video keeps: { lastSeekAt,
-  //                             behind: seconds its last frame was behind }
+  //                             behind: seconds its last frame was behind,
+  //                             reached: it has been on the clock }
   //   previewClock.seek(video, loopLength, follower)       to the clock, now
   //   previewClock.seekIfOff(video, loopLength, follower)  the same, if it is not there
   //   previewClock.keep(video, loopLength, mediaTime, follower)   on every frame
@@ -2851,7 +2855,9 @@
     // about a second.
     var RATE_PER_SECOND_OFF = 2;
     var MAX_RATE_CHANGE = 0.5;
-    var SEEK_BEYOND_S = 2;
+    var SEEK_BEYOND_S = 0.5;
+    var SEEK_LEAD_S = 0.1;
+    var SEEK_AGAIN_WHILE_STARTING_MS = 1000;
     var SEEK_EVERY_MS = 5000;
     var startedAt = null;
     function seconds() {
@@ -2869,10 +2875,12 @@
       if (by < -loopLength / 2) by += loopLength;
       return by;
     }
-    function follower() { return { lastSeekAt: 0, behind: 0 }; }
-    function seek(video, loopLength, state) {
+    function follower() { return { lastSeekAt: 0, behind: 0, reached: false }; }
+    // lead: seconds ahead of the clock to aim, for a video that is playing
+    // (the seek takes a moment, and the clock goes on meanwhile).
+    function seek(video, loopLength, state, lead) {
       state.lastSeekAt = performance.now();
-      video.currentTime = timeIn(loopLength);
+      video.currentTime = (seconds() + (lead || 0)) % loopLength;
     }
     function seekIfOff(video, loopLength, state) {
       if (Math.abs(behind(loopLength, video.currentTime)) > TOLERANCE_S) seek(video, loopLength, state);
@@ -2888,9 +2896,12 @@
       state.behind = by;
       var rate = 1;
       if (Math.abs(by) > SEEK_BEYOND_S) {
-        if (performance.now() - state.lastSeekAt > SEEK_EVERY_MS && !video.seeking) seek(video, loopLength, state);
+        var wait = state.reached ? SEEK_EVERY_MS : SEEK_AGAIN_WHILE_STARTING_MS;
+        if (performance.now() - state.lastSeekAt > wait && !video.seeking) seek(video, loopLength, state, SEEK_LEAD_S);
       } else if (Math.abs(by) > TOLERANCE_S) {
         rate = 1 + Math.max(-MAX_RATE_CHANGE, Math.min(MAX_RATE_CHANGE, by * RATE_PER_SECOND_OFF));
+      } else {
+        state.reached = true;
       }
       if (video.playbackRate !== rate) video.playbackRate = rate;
     }
