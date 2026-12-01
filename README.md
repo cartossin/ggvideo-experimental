@@ -462,7 +462,9 @@ photos, shown by their first frame.
   tier it has, all the pixels it has; its sheets count toward the 4. A
   tile taller than every tier plays its web copy instead, muted and
   looping the first 60 s like the mosaics, drawn the same way; at most 8 at once, nearest the window's centre first, freed
-  as soon as they leave the screen or the grid. Only as a degraded case,
+  as soon as they leave the screen or the grid, and started only once the
+  grid has rested a quarter of a second (each is a request for a whole
+  video; a scroll would begin one for every tile it passes). Only as a degraded case,
   when the tiles on screen are spread over more than 4 sheets of the
   right tier, a smaller tier plays. A sheet off screen pauses at once and
   is freed after 15 s. Opening the player view frees every sheet at once:

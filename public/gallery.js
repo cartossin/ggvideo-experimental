@@ -3067,6 +3067,7 @@
     // draw; otherwise only which sheets play changes.
     function onScroll() {
       if (!active || !canvasEl) return;
+      noteScroll();
       var dpr = devicePixelRatio();
       var onScreen = videoTilesOnScreen();
       if (chooseTier(onScreen, dpr).chosen !== chosenTier) { scheduleGridRedraw(); return; }
@@ -3074,6 +3075,26 @@
     }
 
     // ---- which sheets play ----
+
+    // A web copy is only started once the grid has rested this long. Each
+    // one is a request for a whole video, freed when its tile leaves the
+    // screen: started on every scroll event, a scroll past a thousand
+    // tiles began one for nearly every tile it passed (158 requests,
+    // 238 MB, in 8 s of wheel) and showed almost none of them.
+    var WEB_COPY_REST_MS = 250;
+    var lastScrollAt = 0;
+    var restTimer = null;
+    function noteScroll() {
+      lastScrollAt = performance.now();
+      clearTimeout(restTimer);
+      restTimer = setTimeout(startWebCopiesAtRest, WEB_COPY_REST_MS);
+    }
+    function gridAtRest() { return performance.now() - lastScrollAt >= WEB_COPY_REST_MS; }
+    function startWebCopiesAtRest() {
+      restTimer = null;
+      if (!active || !canvasEl) return;
+      updatePlayers(videoTilesOnScreen(), devicePixelRatio());
+    }
 
     function updatePlayers(onScreen, dpr) {
       if (!motionAllowed()) { pauseAll(); return; }
@@ -3179,15 +3200,18 @@
     }
 
     // The web copies to play: tiles on screen that play theirs, nearest the
-    // window's centre first, at most MAX_PLAYING_WEB_COPIES.
+    // window's centre first, at most MAX_PLAYING_WEB_COPIES. While the grid
+    // is being scrolled, only among the ones already playing: none starts.
     function webCopiesToPlay(onScreen) {
       var thumbsEl = $('thumbs');
       if (!thumbsEl) return [];
       var centreX = thumbsEl.clientWidth / 2, centreY = viewTop(thumbsEl) + thumbsEl.clientHeight / 2;
       var candidates = [];
+      var atRest = gridAtRest();
       onScreen.forEach(function (item) {
         var key = webCopyKey(item.t.name);
         if (!sheetsInBuffer.has(key) || !sheetMayPlay(key)) return;
+        if (!atRest && !players.has(key)) return;
         var dx = item.t.x + item.t.w / 2 - centreX, dy = item.t.y + item.t.h / 2 - centreY;
         candidates.push({ key: key, distance: dx * dx + dy * dy });
       });
