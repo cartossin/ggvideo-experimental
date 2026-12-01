@@ -381,7 +381,7 @@ is described below, or null; `firstFrame` is step 5's still, or null) and
 gets `videos` and `videoAtlas` (the `_video.json` contents plus `dir`) from
 one packed file, `gg/_videos.bin`, as it gets the photo list from
 `_imagemap.bin`: each name once, the rest as columns of numbers (the layout
-is at the top of `lib/video_tables.js`), about 100 bytes a video where the
+is at the top of `lib/video_tables.js`), about 86 bytes a video where the
 same tables as JSON were 340. The folder page only names the file, with a
 version that is a hash of its bytes, so the page stays a few KB whatever
 the folder holds and the file can be cached for good by browsers and a

@@ -92,7 +92,7 @@
   // describes the layout and has the same unpacking; the two must stay in
   // step. Little-endian, every section starting on a multiple of 8.
   var VIDEO_TABLES_MAGIC = 'GGVT';
-  var VIDEO_TABLES_VERSION = 1;
+  var VIDEO_TABLES_VERSION = 2;
   var VIDEO_TABLES_NO_TILE = 0xFFFF;
   var VIDEO_TABLES_TILE_NUMBERS = 5;
   var VIDEO_FLAG = { IN_VIDEOS: 1, HAS_AUDIO: 2, WEB: 4, WEB_VERSION: 8, LOOPS_KEY: 16, LOOPS: 32,
@@ -132,7 +132,9 @@
     function f64(n) { return column(n, 8, view.getFloat64); }
     function u16(n) { return column(n, 2, view.getUint16); }
     function u32(n) { return column(n, 4, view.getUint32); }
-    var duration = f64(count), firstVersion = f64(count);
+    var milliseconds = header.durationsInMs ? u32(count) : null;
+    var duration = milliseconds ? function (index) { return milliseconds(index) / 1000; } : f64(count);
+    var firstVersion = f64(count);
     var width = u16(count), height = u16(count), flags = u16(count);
     var webVersion = f64(header.webVersions);
     var S = header.storyboards;
@@ -170,22 +172,26 @@
     var videoAtlas = null;
     if (header.atlas) {
       var atlasCount = header.atlasCount;
-      var order = u32(atlasCount);
+      var order = header.atlasInNameOrder ? function (index) { return index; } : u32(atlasCount);
       var atlasNames = new Array(atlasCount);
       for (var a = 0; a < atlasCount; a++) atlasNames[a] = names[order(a)];
       videoAtlas = header.atlas;
       videoAtlas.names = atlasNames;
       Object.keys(videoAtlas.tiers).forEach(function (tierName) {
         var tier = videoAtlas.tiers[tierName];
-        var wasPacked = tier.packed;
+        var wasPacked = tier.packed, tileHeight = tier.tileHeight;
         delete tier.packed;
+        delete tier.tileHeight;
         if (!wasPacked) return;
-        var numbers = u16(atlasCount * VIDEO_TABLES_TILE_NUMBERS);
+        // Four numbers a tile when every tile is tileHeight tall, else five.
+        var perTile = tileHeight === null ? VIDEO_TABLES_TILE_NUMBERS : VIDEO_TABLES_TILE_NUMBERS - 1;
+        var numbers = u16(atlasCount * perTile);
         tier.tiles = new Array(atlasCount);
         for (var t = 0; t < atlasCount; t++) {
-          var base = t * VIDEO_TABLES_TILE_NUMBERS;
+          var base = t * perTile;
           tier.tiles[t] = numbers(base) === VIDEO_TABLES_NO_TILE ? null
-            : [numbers(base), numbers(base + 1), numbers(base + 2), numbers(base + 3), numbers(base + 4)];
+            : [numbers(base), numbers(base + 1), numbers(base + 2), numbers(base + 3),
+              tileHeight === null ? numbers(base + 4) : tileHeight];
         }
       });
     }
