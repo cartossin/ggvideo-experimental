@@ -377,9 +377,15 @@ for every video ffmpeg can read, animated GIFs included (`web` is the web
 copy's file name in `gg/`, or null until it is made; `width` and `height`
 are the displayed size; `loops` is true for an animated GIF; `storyboard`
 is described below, or null; `firstFrame` is step 5's still, or null) and
-`videoAtlasDir` (`video_<id>`, or null while there is no atlas). The folder
-page sets `videos` and `videoAtlas` (the `_video.json` contents plus `dir`)
-next to `spriteMeta`. The build-status poll (`?build-status`) keeps its
+`videoAtlasDir` (`video_<id>`, or null while there is no atlas). The viewer
+gets `videos` and `videoAtlas` (the `_video.json` contents plus `dir`) from
+one packed file, `gg/_videos.bin`, as it gets the photo list from
+`_imagemap.bin`: each name once, the rest as columns of numbers (the layout
+is at the top of `lib/video_tables.js`), about 100 bytes a video where the
+same tables as JSON were 340. The folder page only names the file, with a
+version that is a hash of its bytes, so the page stays a few KB whatever
+the folder holds and the file can be cached for good by browsers and a
+CDN. The build-status poll (`?build-status`) keeps its
 meaning for the stills and adds a `video` object: whether video work is
 running, how many clips, mosaics and web copies are queued, whether the
 atlas is ready, and how many web copies of how many videos are done.

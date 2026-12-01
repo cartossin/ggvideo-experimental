@@ -4,6 +4,8 @@
 //   images = [null, "a.jpg", ...]  (1-indexed)
 //   lastimagevalue, isadmin, hasPasskey, folderURL, spriteMeta, imagemapURL
 //   videos, videoAtlas, webCopySuffix: see lib/page.js (null without videos)
+//   videoTablesURL: where videos and videoAtlas are fetched from when the
+//   folder has videos (loadVideoTables); both are null in the page then.
 //   folderURL and imagemapURL are already %-encoded; use them as they are and
 //   encode every name added to them (encodeURIComponent).
 
@@ -82,6 +84,123 @@
     window.lastimagevalue = count;
     if (window.spriteMeta) spriteMeta.imageMap = imageMap;
     fitAllMemo = { W: -1, H: -1, value: 0 };
+    return true;
+  }
+
+  // The folder's video tables (window.videos, window.videoAtlas) from
+  // gg/_videos.bin, packed by the server's lib/video_tables.js, which
+  // describes the layout and has the same unpacking; the two must stay in
+  // step. Little-endian, every section starting on a multiple of 8.
+  var VIDEO_TABLES_MAGIC = 'GGVT';
+  var VIDEO_TABLES_VERSION = 1;
+  var VIDEO_TABLES_NO_TILE = 0xFFFF;
+  var VIDEO_TABLES_TILE_NUMBERS = 5;
+  var VIDEO_FLAG = { IN_VIDEOS: 1, HAS_AUDIO: 2, WEB: 4, WEB_VERSION: 8, LOOPS_KEY: 16, LOOPS: 32,
+    STORYBOARD: 64, STORYBOARD_NULL: 128, FIRST_FRAME: 256, FIRST_FRAME_NULL: 512 };
+
+  function unpackVideoTables(buf) {
+    var bytes = new Uint8Array(buf);
+    var view = new DataView(buf);
+    function padded(length) { return (length + 7) & ~7; }
+    var magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+    if (magic !== VIDEO_TABLES_MAGIC) throw new Error('video tables bad magic: ' + magic);
+    if (view.getUint16(4, true) !== VIDEO_TABLES_VERSION) throw new Error('video tables unknown version');
+    var headerBytes = view.getUint32(8, true);
+    var decoder = new TextDecoder();
+    var header = JSON.parse(decoder.decode(bytes.subarray(12, 12 + headerBytes)));
+    var at = padded(12 + headerBytes);
+    var count = header.count;
+
+    var names = new Array(count);
+    var position = at;
+    for (var i = 0; i < count; i++) {
+      var end = position;
+      while (end < bytes.length && bytes[end] !== 0) end++;
+      if (end >= bytes.length) throw new Error('video tables truncated: ' + i + ' of ' + count + ' names');
+      names[i] = decoder.decode(bytes.subarray(position, end));
+      position = end + 1;
+    }
+    at = padded(at + header.namesBytes);
+
+    // A column of n numbers starting here; returns its reader and moves on.
+    function column(n, size, read) {
+      var start = at;
+      at = padded(at + n * size);
+      if (at > padded(bytes.length)) throw new Error('video tables truncated');
+      return function (index) { return read.call(view, start + index * size, true); };
+    }
+    function f64(n) { return column(n, 8, view.getFloat64); }
+    function u16(n) { return column(n, 2, view.getUint16); }
+    function u32(n) { return column(n, 4, view.getUint32); }
+    var duration = f64(count), firstVersion = f64(count);
+    var width = u16(count), height = u16(count), flags = u16(count);
+    var webVersion = f64(header.webVersions);
+    var S = header.storyboards;
+    var sbInterval = f64(S), sbVersion = f64(S), sbCount = u16(S), sbWidth = u16(S), sbHeight = u16(S),
+      sbColumns = u16(S), sbRows = u16(S);
+
+    var videos = {};
+    var webVersionsRead = 0, storyboardsRead = 0;
+    for (var v = 0; v < count; v++) {
+      var f = flags(v), name = names[v];
+      var w = (f & VIDEO_FLAG.WEB_VERSION) ? webVersionsRead++ : -1;
+      var s = (f & VIDEO_FLAG.STORYBOARD) ? storyboardsRead++ : -1;
+      if (!(f & VIDEO_FLAG.IN_VIDEOS)) continue;
+      var entry = { duration: duration(v), web: (f & VIDEO_FLAG.WEB) ? name + header.suffix.web : null };
+      if (w >= 0) entry.webVersion = webVersion(w).toString(36);
+      entry.hasAudio = !!(f & VIDEO_FLAG.HAS_AUDIO);
+      entry.width = width(v);
+      entry.height = height(v);
+      if (f & VIDEO_FLAG.LOOPS_KEY) entry.loops = !!(f & VIDEO_FLAG.LOOPS);
+      if (f & VIDEO_FLAG.STORYBOARD_NULL) entry.storyboard = null;
+      if (s >= 0) {
+        var sheets = [];
+        var sheetCount = Math.ceil(sbCount(s) / (sbColumns(s) * sbRows(s)));
+        for (var k = 0; k < sheetCount; k++) sheets.push(name + header.suffix.storyboardSheet[0] + k + header.suffix.storyboardSheet[1]);
+        entry.storyboard = { interval: sbInterval(s), count: sbCount(s), width: sbWidth(s), height: sbHeight(s),
+          columns: sbColumns(s), rows: sbRows(s), version: sbVersion(s).toString(36), sheets: sheets,
+          times: name + header.suffix.storyboardTimes };
+      }
+      if (f & VIDEO_FLAG.FIRST_FRAME_NULL) entry.firstFrame = null;
+      if (f & VIDEO_FLAG.FIRST_FRAME) entry.firstFrame = { file: name + header.suffix.first, version: firstVersion(v).toString(36) };
+      videos[name] = entry;
+    }
+    Object.keys(header.odd).forEach(function (oddName) { videos[oddName] = header.odd[oddName]; });
+
+    var videoAtlas = null;
+    if (header.atlas) {
+      var atlasCount = header.atlasCount;
+      var order = u32(atlasCount);
+      var atlasNames = new Array(atlasCount);
+      for (var a = 0; a < atlasCount; a++) atlasNames[a] = names[order(a)];
+      videoAtlas = header.atlas;
+      videoAtlas.names = atlasNames;
+      Object.keys(videoAtlas.tiers).forEach(function (tierName) {
+        var tier = videoAtlas.tiers[tierName];
+        var wasPacked = tier.packed;
+        delete tier.packed;
+        if (!wasPacked) return;
+        var numbers = u16(atlasCount * VIDEO_TABLES_TILE_NUMBERS);
+        tier.tiles = new Array(atlasCount);
+        for (var t = 0; t < atlasCount; t++) {
+          var base = t * VIDEO_TABLES_TILE_NUMBERS;
+          tier.tiles[t] = numbers(base) === VIDEO_TABLES_NO_TILE ? null
+            : [numbers(base), numbers(base + 1), numbers(base + 2), numbers(base + 3), numbers(base + 4)];
+        }
+      });
+    }
+    return { videos: videos, videoAtlas: videoAtlas };
+  }
+
+  // Fetches and unpacks the folder's video tables, if the page names any.
+  async function loadVideoTables() {
+    if (!window.videoTablesURL) return false;
+    var resp = await fetchFromBuild(window.videoTablesURL, { credentials: 'same-origin' });
+    var tables = unpackVideoTables(await resp.arrayBuffer());
+    window.videos = tables.videos;
+    window.videoAtlas = tables.videoAtlas;
+    posterSheets.readTables();
+    movingTiles.readTables();
     return true;
   }
 
@@ -2199,10 +2318,23 @@
   // the sheets the buffer spans, 6.4 MB for a full 3840x416 one.
   var posterSheets = (function () {
     var TIER = 200;
-    var atlas = window.videoAtlas && window.videoAtlas.tiers && window.videoAtlas.names ? window.videoAtlas : null;
-    var tier = atlas ? atlas.tiers['h' + TIER] : null;
+    var atlas = null, tier = null;
     var atlasIndexByName = new Map();
-    if (tier) atlas.names.forEach(function (name, index) { atlasIndexByName.set(name, index); });
+    var allKeys = [];   // every poster sheet's texture key, for freeing them
+    // Reads window.videoAtlas: now, for a page that carries it, and again
+    // once the folder's video tables are loaded (loadVideoTables).
+    function readTables() {
+      atlas = window.videoAtlas && window.videoAtlas.tiers && window.videoAtlas.names ? window.videoAtlas : null;
+      tier = atlas ? atlas.tiers['h' + TIER] : null;
+      atlasIndexByName = new Map();
+      allKeys = [];
+      if (!tier) return;
+      atlas.names.forEach(function (name, index) { atlasIndexByName.set(name, index); });
+      tier.sheets.forEach(function (sheet) {
+        (sheet.posters || []).forEach(function (band) { allKeys.push(textureKey(band.file)); });
+      });
+    }
+    readTables();
     var loads = new Map();   // texture key -> { ctrl, onScreen }, while fetching or decoding
     var failed = new Set();  // texture keys given up on: their tiles use their own files
 
@@ -2233,12 +2365,6 @@
       }
       return null;
     }
-
-    // Every poster sheet's texture key, for freeing them.
-    var allKeys = [];
-    if (tier) tier.sheets.forEach(function (sheet) {
-      (sheet.posters || []).forEach(function (band) { allKeys.push(textureKey(band.file)); });
-    });
 
     // Load the sheets the buffer's tiles are drawn from (wanted: texture
     // key -> { source, onScreen }) that are not on the GPU: first those
@@ -2310,7 +2436,7 @@
       return { onGpu: onGpu, loading: Array.from(loads.keys()), failed: Array.from(failed) };
     }
 
-    return { sourceFor: sourceFor, loadFor: loadFor, keepOnly: keepOnly, loadingForScreen: loadingForScreen, stats: stats };
+    return { readTables: readTables, sourceFor: sourceFor, loadFor: loadFor, keepOnly: keepOnly, loadingForScreen: loadingForScreen, stats: stats };
   })();
 
   // Whether tile t's texture at the per-photo tier tierH is on the GPU: its
@@ -2761,21 +2887,38 @@
     // freed. One still downloading is freed at once (stopPlayer).
     var RELEASE_AFTER_MS = 15000;
 
-    var atlas = window.videoAtlas && window.videoAtlas.tiers && window.videoAtlas.names ? window.videoAtlas : null;
+    var atlas = null;
     var tierHeights = [];               // the atlas's tier heights, ascending
     var atlasIndexByName = new Map();   // video name -> index into names and tiles
-    if (atlas) {
-      tierHeights = Object.keys(atlas.tiers).map(function (key) { return parseInt(key.slice(1), 10); })
-        .filter(function (h) { return h > 0; }).sort(function (a, b) { return a - b; });
-      atlas.names.forEach(function (name, index) { atlasIndexByName.set(name, index); });
-      if (!tierHeights.length) atlas = null;
-    }
     // Loops of a web copy in the grid: the first loopSeconds, as in the
     // mosaics (VIDEO_PREVIEW_SECONDS on the server, 60 by default).
-    var loopSeconds = atlas && atlas.loopSeconds > 0 ? atlas.loopSeconds : 60;
-    var anyWebCopy = !!window.videos && Object.keys(window.videos).some(function (name) { return !!window.videos[name].web; });
-    // Without either there is nothing to move: every call below returns at once.
-    var active = !!atlas || anyWebCopy;
+    var loopSeconds = 60;
+    // Without an atlas or a web copy there is nothing to move: every call
+    // below returns at once.
+    var active = false;
+    // Reads window.videoAtlas and window.videos: now, for a page that
+    // carries them, and again once the folder's video tables are loaded
+    // (loadVideoTables), before the grid is first drawn.
+    function readTables() {
+      atlas = window.videoAtlas && window.videoAtlas.tiers && window.videoAtlas.names ? window.videoAtlas : null;
+      tierHeights = [];
+      atlasIndexByName = new Map();
+      if (atlas) {
+        tierHeights = Object.keys(atlas.tiers).map(function (key) { return parseInt(key.slice(1), 10); })
+          .filter(function (h) { return h > 0; }).sort(function (a, b) { return a - b; });
+        atlas.names.forEach(function (name, index) { atlasIndexByName.set(name, index); });
+        if (!tierHeights.length) atlas = null;
+      }
+      loopSeconds = atlas && atlas.loopSeconds > 0 ? atlas.loopSeconds : 60;
+      var anyWebCopy = !!window.videos && Object.keys(window.videos).some(function (name) { return !!window.videos[name].web; });
+      active = !!atlas || anyWebCopy;
+      if (active && !watchingVisibility) {
+        document.addEventListener('visibilitychange', onVisibilityChanged);
+        watchingVisibility = true;
+      }
+    }
+    var watchingVisibility = false;
+    readTables();
     var frameCallbackSupported = typeof HTMLVideoElement !== 'undefined' &&
       'requestVideoFrameCallback' in HTMLVideoElement.prototype;
 
@@ -3432,7 +3575,6 @@
       if (canvasEl) scheduleGridRedraw();
       if (filmstripEl) scheduleFilmstripRedraw();
     }
-    if (active) document.addEventListener('visibilitychange', onVisibilityChanged);
 
     // Test hook: every tile on screen drawn from a video frame now, with
     // its size in device px and the size of the picture it is drawn from
@@ -3479,7 +3621,7 @@
         textureBytes: textureBytes, uploads: counters.uploads, uploadMs: counters.uploadMs, drawMs: counters.drawMs };
     }
 
-    return { setLeaving: setLeaving, afterGridDraw: afterGridDraw, onScroll: onScroll, pauseAll: pauseAll,
+    return { readTables: readTables, setLeaving: setLeaving, afterGridDraw: afterGridDraw, onScroll: onScroll, pauseAll: pauseAll,
       releaseAll: releaseAll, forgetTextures: forgetTextures, showStrip: showStrip, stripFrameOf: stripFrameOf, leaveStrip: leaveStrip,
       stats: stats };
   })();
@@ -6008,21 +6150,27 @@
       });
     }
 
-    if (window.imagemapURL && window.spriteMeta) {
+    // The photo list and the video tables are fetched together; the grid
+    // is first drawn when both are here.
+    var hasPhotoList = !!(window.imagemapURL && window.spriteMeta);
+    if (hasPhotoList || window.videoTablesURL) {
       var thumbsEl = $('thumbs');
       if (thumbsEl) thumbsEl.innerHTML = '<div style="padding:32px;text-align:center;color:#888">Loading…</div>';
       var showPhotoListFailed = function () {
         photoListFailed = true;
         runInitialRoute();
       };
-      withRetries(loadImagemap).then(runInitialRoute, function (e) {
+      Promise.all([
+        hasPhotoList ? withRetries(loadImagemap) : null,
+        withRetries(loadVideoTables),
+      ]).then(runInitialRoute, function (e) {
         if (e && e.buildReplaced) {
           // The folder has a newer build: the page keeps saying "Loading…"
           // and reloads onto it, or says it failed if it cannot.
           afterReplacedBuildGivenUp = showPhotoListFailed;
           return;
         }
-        console.warn('[imagemap] load failed:', e);
+        console.warn('[imagemap or video tables] load failed:', e);
         showPhotoListFailed();
       });
     } else {
